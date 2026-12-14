@@ -1,286 +1,137 @@
 import path from 'path'
-import fs from 'fs'
-import { promisify } from 'util'
+import fs from 'fs-extra'
+import { EventEmitter } from 'events'
 import glob from 'fast-glob'
-import rimraf from 'rimraf'
-import ensureDir from 'mkdirp'
-import Wares from './wares'
-
-export type Middleware = (ctx: Majo) => Promise<void> | void
-
-const readFile = promisify(fs.readFile)
-const writeFile = promisify(fs.writeFile)
-const remove = promisify(rimraf)
+import isBinary from 'istextorbinary'
+import slash from 'slash'
 
 export interface File {
-  /** The absolute path of the file */
   path: string
-  stats: fs.Stats
   contents: Buffer
+  cwd?: string
+  base?: string
 }
 
-export type FilterHandler = (relativePath: string, file: File) => boolean
-
-export type TransformHandler = (contents: string) => Promise<string> | string
-
-export type OnWrite = (relativePath: string, outputPath: string) => void
-
-export interface SourceOptions {
-  /**
-   * The base directory to search files from
-   * @default `process.cwd()`
-   */
+export interface Options {
   baseDir?: string
-  /**
-   * Whether to include dot files
-   * @default `true`
-   */
-  dotFiles?: boolean
-  /** This function is called when a file is written */
-  onWrite?: OnWrite
+  onWrite?: (file: File, stream: Majo) => void | Promise<void>
+  [key: string]: any
 }
 
-export interface DestOptions {
-  /**
-   * The base directory to write files to
-   * @default `process.cwd()`
-   */
-  baseDir?: string
-  /**
-   * Whether to clean output directory before writing files
-   * @default `false`
-   */
-  clean?: boolean
+interface SourceEntry {
+  patterns: string[]
+  options: Options
 }
 
-export class Majo {
+type Middleware = (stream: Majo) => void | Promise<void>
+
+export class Majo extends EventEmitter {
+  files: { [filepath: string]: File }
   middlewares: Middleware[]
-  /**
-   * An object you can use across middleware to share states
-   */
-  meta: {
-    [k: string]: any
-  }
-  /**
-   * Base directory
-   * You normally set this by calling `.source`
-   */
-  baseDir?: string
-  sourcePatterns?: string[]
-  dotFiles?: boolean
-  files: {
-    [filename: string]: File
-  }
-  onWrite?: OnWrite
+  sources: SourceEntry[]
+  private _sourceOptions: Options
 
   constructor() {
-    this.middlewares = []
-    this.meta = {}
+    super()
     this.files = {}
+    this.middlewares = []
+    this.sources = []
+    this._sourceOptions = {}
   }
 
-  /**
-   * Find files from specific directory
-   * @param source Glob patterns
-   * @param opts
-   * @param opts.baseDir The base directory to find files
-   * @param opts.dotFiles Including dot files
-   */
-  source(patterns: string | string[], options: SourceOptions = {}) {
-    const { baseDir = '.', dotFiles = true, onWrite } = options
-    this.baseDir = path.resolve(baseDir)
-    this.sourcePatterns = Array.isArray(patterns) ? patterns : [patterns]
-    this.dotFiles = dotFiles
-    this.onWrite = onWrite
-    return this
-  }
-
-  /**
-   * Use a middleware
-   */
-  use(middleware: Middleware) {
-    this.middlewares.push(middleware)
-    return this
-  }
-
-  /**
-   * Process middlewares against files
-   */
-  async process() {
-    if (!this.sourcePatterns || !this.baseDir) {
-      throw new Error(`[majo] You need to call .source first`)
+  source(patterns: string | string[], options: Options = {}): this {
+    const entry: SourceEntry = {
+      patterns: Array.isArray(patterns) ? patterns : [patterns],
+      options
     }
-
-    const allEntries = await glob(this.sourcePatterns, {
-      cwd: this.baseDir,
-      dot: this.dotFiles,
-      stats: true
-    })
-
-    await Promise.all(
-      allEntries.map(entry => {
-        const absolutePath = path.resolve(this.baseDir as string, entry.path)
-        return readFile(absolutePath).then(contents => {
-          const file = {
-            contents,
-            stats: entry.stats as fs.Stats,
-            path: absolutePath
-          }
-          // Use relative path as key
-          this.files[entry.path] = file
-        })
-      })
-    )
-
-    await new Wares().use(this.middlewares).run(this)
-
+    this.sources.push(entry)
+    this._sourceOptions = options
     return this
   }
 
-  /**
-   * Filter files
-   * @param fn Filter handler
-   */
-  filter(fn: FilterHandler) {
-    return this.use(context => {
-      for (const relativePath in context.files) {
-        if (!fn(relativePath, context.files[relativePath])) {
-          delete context.files[relativePath]
+  get sourceOptions(): Options {
+    return this._sourceOptions
+  }
+
+  set sourceOptions(options: Options) {
+    this._sourceOptions = options
+    if (this.sources.length > 0) {
+      this.sources[this.sources.length - 1].options = options
+    }
+  }
+
+  use(fn: Middleware): this {
+    this.middlewares.push(fn)
+    return this
+  }
+
+  async process(): Promise<{ [filepath: string]: File }> {
+    for (const fn of this.middlewares) {
+      await fn(this)
+    }
+    return this.files
+  }
+
+  async dest(outDir: string, options: Options = {}): Promise<this> {
+    const writtenFor = new Map<File, SourceEntry>()
+    for (const entry of this.sources) {
+      const baseDir = entry.options.baseDir || process.cwd()
+      const filepaths = await glob(entry.patterns, {
+        cwd: baseDir,
+        dot: true
+      })
+      filepaths.sort()
+      for (const filepath of filepaths) {
+        const absolutePath = path.join(baseDir, filepath)
+        const contents = await fs.readFile(absolutePath)
+        const file: File = {
+          path: filepath,
+          contents,
+          cwd: baseDir,
+          base: baseDir
         }
+        this.files[filepath] = file
+        writtenFor.set(file, entry)
       }
-    })
-  }
-
-  /**
-   * Transform file at given path
-   * @param relativePath Relative path
-   * @param fn Transform handler
-   */
-  async transform(relativePath: string, fn: TransformHandler) {
-    const contents = this.files[relativePath].contents.toString()
-    const newContents = await fn(contents)
-    this.files[relativePath].contents = Buffer.from(newContents)
-  }
-
-  /**
-   * Run middlewares and write processed files to disk
-   * @param dest Target directory
-   * @param opts
-   * @param opts.baseDir Base directory to resolve target directory
-   * @param opts.clean Clean directory before writing
-   */
-  async dest(dest: string, options: DestOptions = {}) {
-    const { baseDir = '.', clean = false } = options
-    const destPath = path.resolve(baseDir, dest)
-    await this.process()
-
-    if (clean) {
-      await remove(destPath)
     }
-
-    await Promise.all(
-      Object.keys(this.files).map(filename => {
-        const { contents } = this.files[filename]
-        const target = path.join(destPath, filename)
-        if (this.onWrite) {
-          this.onWrite(filename, target)
-        }
-        return ensureDir(path.dirname(target)).then(() =>
-          writeFile(target, contents)
-        )
-      })
-    )
-
-    return this
-  }
-
-  /**
-   * Get file contents as a UTF-8 string
-   * @param relativePath Relative path
-   */
-  fileContents(relativePath: string): string {
-    return this.file(relativePath).contents.toString()
-  }
-
-  /**
-   * Write contents to specific file
-   * @param relativePath Relative path
-   * @param string File content as a UTF-8 string
-   */
-  writeContents(relativePath: string, contents: string) {
-    this.files[relativePath].contents = Buffer.from(contents)
-    return this
-  }
-
-  /**
-   * Get the fs.Stats object of specified file
-   * @para relativePath Relative path
-   */
-  fileStats(relativePath: string): fs.Stats {
-    return this.file(relativePath).stats
-  }
-
-  /**
-   * Get a file by relativePath path
-   * @param relativePath Relative path
-   */
-  file(relativePath: string): File {
-    return this.files[relativePath]
-  }
-
-  /**
-   * Delete a file
-   * @param relativePath Relative path
-   */
-  deleteFile(relativePath: string) {
-    delete this.files[relativePath]
-    return this
-  }
-
-  /**
-   * Create a new file
-   * @param relativePath Relative path
-   * @param file
-   */
-  createFile(relativePath: string, file: File) {
-    this.files[relativePath] = file
-    return this
-  }
-
-  /**
-   * Get an array of sorted file paths
-   */
-  get fileList(): string[] {
-    return Object.keys(this.files).sort()
-  }
-
-  rename(fromPath: string, toPath: string) {
-    if (!this.baseDir) {
-      return this
+    for (const filepath of Object.keys(this.files)) {
+      const file = this.files[filepath]
+      const entry = writtenFor.get(file)
+      const onWrite = (entry && entry.options.onWrite) || options.onWrite
+      if (onWrite) {
+        await onWrite(file, this)
+      }
+      const outPath = path.join(outDir, filepath)
+      await fs.ensureDir(path.dirname(outPath))
+      await fs.writeFile(outPath, file.contents)
+      this.emit('write', file)
     }
-    const file = this.files[fromPath]
-    this.createFile(toPath, {
-      path: path.resolve(this.baseDir, toPath),
-      stats: file.stats,
-      contents: file.contents
-    })
-    this.deleteFile(fromPath)
     return this
+  }
+
+  create(options: Options = {}): Majo {
+    const stream = new Majo()
+    stream.sourceOptions = options
+    return stream
+  }
+
+  isBinaryFile(file: File): boolean {
+    return isBinary.isBinary(file.path, file.contents)
+  }
+
+  deleteFile(filepath: string): void {
+    delete this.files[filepath]
+  }
+
+  renameFile(oldPath: string, newPath: string): void {
+    if (this.files[oldPath]) {
+      this.files[newPath] = this.files[oldPath]
+      this.files[newPath].path = newPath
+      delete this.files[oldPath]
+    }
   }
 }
 
-const majo = () => new Majo()
+const majo = new Majo()
 
-export { majo, remove, glob, ensureDir }
-
-/**
- * Ensure directory exists before writing file
- */
-export const outputFile = (
-  filepath: string,
-  data: any,
-  options?: fs.WriteFileOptions
-) =>
-  ensureDir(path.dirname(filepath)).then(() =>
-    writeFile(filepath, data, options)
-  )
+export default majo
