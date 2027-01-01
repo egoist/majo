@@ -50,6 +50,72 @@ test('stats', async () => {
   expect(typeof stream.files['foo.md'].stats).toBe('object')
 })
 
+test('multiple sources', async () => {
+  const stream = majo()
+
+  stream
+    .source('*.js', { baseDir: path.join(__dirname, 'fixture/source') })
+    .source('*.md', { baseDir: path.join(__dirname, 'fixture/stats') })
+
+  await stream.process()
+
+  expect(stream.fileList).toEqual(['foo.md', 'should-filter.js', 'tmp.js'])
+  // Each file remembers the base directory it was sourced from
+  expect(stream.file('tmp.js').baseDir).toBe(
+    path.resolve(__dirname, 'fixture/source')
+  )
+  expect(stream.file('foo.md').baseDir).toBe(
+    path.resolve(__dirname, 'fixture/stats')
+  )
+})
+
+test('multiple sources with dest', async () => {
+  const outputDir = path.join(__dirname, 'output/multiple-sources')
+  await remove(outputDir)
+
+  const written: [string, string][] = []
+  const stream = await majo()
+    .source('*.js', {
+      baseDir: path.join(__dirname, 'fixture/source'),
+      onWrite: (from, to) => written.push([from, to])
+    })
+    .source('*.md', { baseDir: path.join(__dirname, 'fixture/stats') })
+    .dest('./output/multiple-sources', { baseDir: __dirname })
+
+  expect(stream.fileList).toEqual(['foo.md', 'should-filter.js', 'tmp.js'])
+  expect(
+    await glob('**/*', { cwd: outputDir }).then(result => result.sort())
+  ).toEqual(stream.fileList)
+  // onWrite only applies to files from the source call that set it
+  expect(written).toEqual([
+    ['should-filter.js', path.join(outputDir, 'should-filter.js')],
+    ['tmp.js', path.join(outputDir, 'tmp.js')]
+  ])
+})
+
+test('rename keeps the source base directory of each file', async () => {
+  const stream = majo()
+
+  stream
+    .source('*.txt', { baseDir: path.join(__dirname, 'fixture/rename') })
+    .source('*.md', { baseDir: path.join(__dirname, 'fixture/stats') })
+
+  stream.use(ctx => {
+    ctx.rename('a.txt', 'b/c.txt')
+    ctx.rename('foo.md', 'notes/foo.md')
+  })
+
+  await stream.process()
+
+  expect(stream.fileList).toEqual(['b/c.txt', 'notes/foo.md'])
+  expect(stream.file('b/c.txt').path).toBe(
+    path.resolve(__dirname, 'fixture/rename', 'b/c.txt')
+  )
+  expect(stream.file('notes/foo.md').path).toBe(
+    path.resolve(__dirname, 'fixture/stats', 'notes/foo.md')
+  )
+})
+
 test('rename', async () => {
   const stream = majo()
 

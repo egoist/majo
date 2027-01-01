@@ -17,6 +17,22 @@ export interface File {
   path: string
   stats: fs.Stats
   contents: Buffer
+  /**
+   * The base directory the file was read from, set by `.source`
+   */
+  baseDir?: string
+  /**
+   * Called when this file is written by `.dest`, taken from the
+   * `onWrite` option of the `.source` call that read the file
+   */
+  onWrite?: OnWrite
+}
+
+interface SourceSet {
+  patterns: string[]
+  baseDir: string
+  dotFiles: boolean
+  onWrite?: OnWrite
 }
 
 export type FilterHandler = (relativePath: string, file: File) => boolean
@@ -62,12 +78,16 @@ export class Majo {
     [k: string]: any
   }
   /**
-   * Base directory
-   * You normally set this by calling `.source`
+   * Base directory of the most recent `.source` call
    */
   baseDir?: string
   sourcePatterns?: string[]
   dotFiles?: boolean
+  /**
+   * Every `.source` call is kept, files from all of
+   * them are merged together in `.process`
+   */
+  sourceSets: SourceSet[]
   files: {
     [filename: string]: File
   }
@@ -76,11 +96,22 @@ export class Majo {
   constructor() {
     this.middlewares = []
     this.meta = {}
+    this.sourceSets = []
     this.files = {}
   }
 
   /**
    * Find files from specific directory
+   *
+   * Can be called multiple times to source files from
+   * different directories, e.g:
+   *
+   * ```js
+   * stream
+   *   .source('*.js', { baseDir: './foo' })
+   *   .source('*.css', { baseDir: './bar' })
+   * ```
+   *
    * @param source Glob patterns
    * @param opts
    * @param opts.baseDir The base directory to find files
@@ -88,8 +119,19 @@ export class Majo {
    */
   source(patterns: string | string[], options: SourceOptions = {}) {
     const { baseDir = '.', dotFiles = true, onWrite } = options
-    this.baseDir = path.resolve(baseDir)
-    this.sourcePatterns = Array.isArray(patterns) ? patterns : [patterns]
+    const sourcePatterns = Array.isArray(patterns) ? patterns : [patterns]
+    const resolvedBaseDir = path.resolve(baseDir)
+
+    this.sourceSets.push({
+      patterns: sourcePatterns,
+      baseDir: resolvedBaseDir,
+      dotFiles,
+      onWrite
+    })
+
+    // Keep the legacy single-source fields in sync with the latest call
+    this.baseDir = resolvedBaseDir
+    this.sourcePatterns = sourcePatterns
     this.dotFiles = dotFiles
     this.onWrite = onWrite
     return this
@@ -107,30 +149,34 @@ export class Majo {
    * Process middlewares against files
    */
   async process() {
-    if (!this.sourcePatterns || !this.baseDir) {
+    if (this.sourceSets.length === 0) {
       throw new Error(`[majo] You need to call .source first`)
     }
 
-    const allEntries = await glob(this.sourcePatterns, {
-      cwd: this.baseDir,
-      dot: this.dotFiles,
-      stats: true
-    })
-
-    await Promise.all(
-      allEntries.map(entry => {
-        const absolutePath = path.resolve(this.baseDir as string, entry.path)
-        return readFile(absolutePath).then(contents => {
-          const file = {
-            contents,
-            stats: entry.stats as fs.Stats,
-            path: absolutePath
-          }
-          // Use relative path as key
-          this.files[entry.path] = file
-        })
+    for (const { patterns, baseDir, dotFiles, onWrite } of this.sourceSets) {
+      const allEntries = await glob(patterns, {
+        cwd: baseDir,
+        dot: dotFiles,
+        stats: true
       })
-    )
+
+      await Promise.all(
+        allEntries.map(entry => {
+          const absolutePath = path.resolve(baseDir, entry.path)
+          return readFile(absolutePath).then(contents => {
+            const file: File = {
+              contents,
+              stats: entry.stats as fs.Stats,
+              path: absolutePath,
+              baseDir,
+              onWrite
+            }
+            // Use relative path as key
+            this.files[entry.path] = file
+          })
+        })
+      )
+    }
 
     await new Wares().use(this.middlewares).run(this)
 
@@ -180,10 +226,12 @@ export class Majo {
 
     await Promise.all(
       Object.keys(this.files).map(filename => {
-        const { contents } = this.files[filename]
+        const file = this.files[filename]
+        const { contents } = file
         const target = path.join(destPath, filename)
-        if (this.onWrite) {
-          this.onWrite(filename, target)
+        const onWrite = file.onWrite || this.onWrite
+        if (onWrite) {
+          onWrite(filename, target)
         }
         return ensureDir(path.dirname(target)).then(() =>
           writeFile(target, contents)
@@ -255,14 +303,19 @@ export class Majo {
   }
 
   rename(fromPath: string, toPath: string) {
-    if (!this.baseDir) {
+    const file = this.files[fromPath]
+    if (!file) {
       return this
     }
-    const file = this.files[fromPath]
+    // Resolve against the directory the file was sourced from, so files
+    // from different `.source` calls keep their original base directory
+    const baseDir = file.baseDir || this.baseDir
     this.createFile(toPath, {
-      path: path.resolve(this.baseDir, toPath),
+      path: baseDir ? path.resolve(baseDir, toPath) : toPath,
       stats: file.stats,
-      contents: file.contents
+      contents: file.contents,
+      baseDir,
+      onWrite: file.onWrite
     })
     this.deleteFile(fromPath)
     return this
