@@ -87,10 +87,27 @@ test('multiple sources with dest', async () => {
     await glob('**/*', { cwd: outputDir }).then(result => result.sort())
   ).toEqual(stream.fileList)
   // onWrite only applies to files from the source call that set it
-  expect(written).toEqual([
+  expect(written.sort()).toEqual([
     ['should-filter.js', path.join(outputDir, 'should-filter.js')],
     ['tmp.js', path.join(outputDir, 'tmp.js')]
   ])
+})
+
+test('the last onWrite only receives its own files after renaming', async () => {
+  const written: string[] = []
+  await majo()
+    .source('*.js', { baseDir: path.join(__dirname, 'fixture/source') })
+    .source('*.md', {
+      baseDir: path.join(__dirname, 'fixture/stats'),
+      onWrite: name => written.push(name)
+    })
+    .use(ctx => {
+      ctx.rename('tmp.js', 'renamed.js')
+      ctx.rename('foo.md', 'notes.md')
+    })
+    .dest('./output/last-handler', { baseDir: __dirname })
+
+  expect(written).toEqual(['notes.md'])
 })
 
 test('rename keeps the source base directory of each file', async () => {

@@ -229,7 +229,9 @@ export class Majo {
         const file = this.files[filename]
         const { contents } = file
         const target = path.join(destPath, filename)
-        const onWrite = file.onWrite || this.onWrite
+        // A source without a callback must not inherit the last source's.
+        const onWrite =
+          file.onWrite || (file.baseDir ? undefined : this.onWrite)
         if (onWrite) {
           onWrite(filename, target)
         }
