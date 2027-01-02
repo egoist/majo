@@ -316,7 +316,7 @@ export class Majo {
       path: baseDir ? path.resolve(baseDir, toPath) : toPath,
       stats: file.stats,
       contents: file.contents,
-      baseDir,
+      baseDir: file.baseDir,
       onWrite: file.onWrite
     })
     this.deleteFile(fromPath)

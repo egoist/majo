@@ -110,6 +110,23 @@ test('the last onWrite only receives its own files after renaming', async () => 
   expect(written).toEqual(['notes.md'])
 })
 
+test('renamed generated files keep the default write handler', async () => {
+  const written: string[] = []
+  await majo()
+    .source('*.md', {
+      baseDir: path.join(__dirname, 'fixture/stats'),
+      onWrite: name => written.push(name)
+    })
+    .use(ctx => {
+      const { path, stats, contents } = ctx.file('foo.md')
+      ctx.createFile('draft.md', { path, stats, contents })
+      ctx.rename('draft.md', 'generated.md')
+    })
+    .dest('./output/generated', { baseDir: __dirname })
+
+  expect(written.sort()).toEqual(['foo.md', 'generated.md'])
+})
+
 test('rename keeps the source base directory of each file', async () => {
   const stream = majo()
 
